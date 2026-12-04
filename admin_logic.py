@@ -20,12 +20,12 @@ NUM_SESSIONS = 7
 SESSIONS = [FIRST_SESSION + timedelta(weeks=i) for i in range(NUM_SESSIONS)]
 END_TIME = time(22, 15)
 PRICE = 20.0  # standard rate (sliding scale $10-30)
-SPOTS = {"mmp": 10, "wmp": 12}  # must match SPOTS / SPOTS_OVERRIDES in winter_hoopla/app.py
+SPOTS = {"mmp": 12, "wmp": 12}  # must match SPOTS / SPOTS_OVERRIDES in winter_hoopla/app.py
+# Past weeks keep the MMP limits they had (Graham and Tuc played without signing up then).
 SPOTS_OVERRIDES = {
+    date(2026, 11, 16): {"mmp": 10},
     date(2026, 11, 23): {"mmp": 11},
     date(2026, 11, 30): {"mmp": 11},
-    date(2026, 12, 7): {"mmp": 11},
-    date(2026, 12, 14): {"mmp": 11},
 }
 
 
