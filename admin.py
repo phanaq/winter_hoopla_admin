@@ -6,8 +6,10 @@ Pure logic lives in admin_logic.py.
 """
 import hmac
 import html
-from datetime import datetime
-from typing import Dict, List
+import smtplib
+from datetime import date, datetime, time, timedelta
+from email.mime.text import MIMEText
+from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 import streamlit as st
@@ -21,7 +23,7 @@ VENMO_HANDLE = "aphan"
 st.set_page_config(page_title="Hoopla Admin", page_icon="🥏", layout="centered")
 st.markdown(
     """<style>
-    .block-container {padding-top: 1.2rem; padding-left: .8rem; padding-right: .8rem;}
+    .block-container {padding-top: 3.5rem; padding-left: .8rem; padding-right: .8rem;}
     div.stButton > button {min-height: 2.8rem;}
     [data-testid="stMetricValue"] {font-size: 1.5rem;}
     /* keep 2-3 columns side by side on phones instead of stacking */
@@ -144,10 +146,24 @@ def has_waiver(row: Dict) -> bool:
     return row["email"].strip().lower() in waivers
 
 
+GAMES_TABLE = "games"
+
+
+def load_games() -> Optional[List[Dict]]:
+    """Parsed `games` rows, or None until supabase/migrations/20261212000000_lottery.sql has been run."""
+    try:
+        data = get_db().table(GAMES_TABLE).select("*").order("game_date").execute().data or []
+    except Exception:
+        return None
+    return [L.parse_game(g) for g in data]
+
+
 HAS_COLS = has_payment_columns()
 HAS_WAIVERS = has_waivers_table()
 rows = load_rows()
 waivers = load_waivers()
+games = load_games()
+L.set_games(games or [])
 
 if not HAS_COLS:
     st.warning(
@@ -170,11 +186,13 @@ flash = st.session_state.pop("flash", None)
 if flash:
     (st.toast if flash[0] == "success" else st.error)(flash[1])
 
-today_session = L.default_session(datetime.now(L.TZ))
-session = st.selectbox("Week", L.SESSIONS, index=L.SESSIONS.index(today_session),
-                       format_func=L.fmt_session, key="session", label_visibility="collapsed")
-page = st.segmented_control("Page", ["At the field", "Refunds", "Season", "Import", "Export"],
+page = st.segmented_control("Page", ["Lottery", "At the field", "Refunds", "Season", "Import", "Export"],
                             default="At the field", key="page", label_visibility="collapsed") or "At the field"
+session = None
+if page != "Lottery":  # the Lottery page has its own game picker
+    today_session = L.default_session(L.now())
+    session = st.selectbox("Week", L.SESSIONS, index=L.SESSIONS.index(today_session),
+                           format_func=L.fmt_session, key="session", label_visibility="collapsed")
 
 
 # ---------------------------------------------------------------------------
@@ -438,5 +456,339 @@ def export_page() -> None:
                        "hoopla_overview.csv", "text/csv", use_container_width=True, disabled=not rows)
 
 
-{"At the field": field_page, "Refunds": refunds_page, "Season": season_page,
+# ---------------------------------------------------------------------------
+# Lottery (Session 2+): schedule, draw, hand edits, publish + result emails
+# ---------------------------------------------------------------------------
+DEFAULT_SPOTS = 18
+DEFAULT_OPEN_TIME = time(20, 0)  # signups open 8pm Monday, a week before the Monday game
+ENTRY_HOURS = 24
+STATE_BADGE = {"upcoming": "⏳ Not open yet", "open": "🎟️ Entry open", "closed": "🎲 Ready to draw",
+               "published": "📣 Published", "over": "✔️ Played"}
+
+
+def badge(game: Dict, at: datetime) -> str:
+    state = L.game_state(game, at)
+    if state == "closed" and game.get("drawn_at"):
+        return "📝 Drawn, not published"
+    return STATE_BADGE[state]
+
+
+def email_config() -> Dict:
+    try:
+        cfg = dict(st.secrets["email"])
+    except Exception:
+        cfg = {}
+    return {
+        "smtp_server": cfg.get("smtp_server", "smtp.gmail.com"),
+        "smtp_port": int(cfg.get("smtp_port", 587)),
+        "sender_email": cfg.get("sender_email", ""),
+        "sender_password": cfg.get("sender_password", ""),
+        "enabled": str(cfg.get("enabled", "false")).lower() == "true",
+        "test_recipient": str(cfg.get("test_recipient", "")).strip(),
+    }
+
+
+def send_email(to_email: str, subject: str, body: str) -> Tuple[bool, str]:
+    cfg = email_config()
+    if not cfg["enabled"] or not cfg["sender_email"]:
+        return False, "email is turned off"
+    if cfg["test_recipient"]:
+        subject = f"[TEST → {to_email}] {subject}"
+        to_email = cfg["test_recipient"]
+    try:
+        msg = MIMEText(body, "plain")
+        msg["From"], msg["To"], msg["Subject"] = cfg["sender_email"], to_email, subject
+        with smtplib.SMTP(cfg["smtp_server"], cfg["smtp_port"]) as server:
+            server.starttls()
+            server.login(cfg["sender_email"], cfg["sender_password"])
+            server.send_message(msg)
+        return True, ""
+    except Exception as e:
+        return False, str(e)
+
+
+def game_rows(game: Dict) -> List[Dict]:
+    return L.active_rows(rows, game["game_date"])
+
+
+def update_game(game: Dict, values: Dict) -> None:
+    get_db().table(GAMES_TABLE).update(values).eq("game_date", game["game_date"].isoformat()).execute()
+
+
+def save_ranks(ranks: Dict[int, Optional[int]], before: Dict[int, Optional[int]]) -> None:
+    for rid, rank in ranks.items():
+        if before.get(rid) != rank:
+            get_db().table(TABLE).update({"lottery_rank": rank}).eq("id", rid).execute()
+
+
+def do_draw(game: Dict) -> None:
+    gr = game_rows(game)
+    save_ranks(L.draw(gr, game), {r["id"]: r.get("lottery_rank") for r in gr})
+    update_game(game, {"drawn_at": datetime.now(L.TZ).isoformat()})
+    st.session_state.editor_v = st.session_state.get("editor_v", 0) + 1
+    st.session_state.flash = ("success", "Drawn! Check the list, then publish.")
+
+
+def send_unsent(game: Dict) -> None:
+    """Email everyone in this game who hasn't had their result yet (safe to repeat)."""
+    fresh = get_db().table(TABLE).select("*").eq("session_date", game["game_date"].isoformat()) \
+        .is_("cancelled_at", "null").execute().data or []
+    sent, failed = 0, []
+    for r in L.results(fresh, game):
+        if r.get("result_emailed_at"):
+            continue
+        subject, body = L.result_email(r, game, r["result"] == "in", r["position"])
+        ok, err = send_email(r["email"], subject, body)
+        if ok:
+            get_db().table(TABLE).update({"result_emailed_at": datetime.now(L.TZ).isoformat()}).eq("id", r["id"]).execute()
+            sent += 1
+        else:
+            failed.append((r["name"], err))
+    if failed and all(err == "email is turned off" for _, err in failed):
+        st.session_state.flash = ("error", f"Email is turned off in the app's secrets, so no emails went out "
+                                           f"({len(failed)} unsent). Turn it on, then tap Send unsent emails.")
+    elif failed:
+        st.session_state.flash = ("error", f"Sent {sent}. Couldn't email: "
+                                           + "; ".join(f"{n} ({e})" for n, e in failed)
+                                           + ". Tap Send unsent emails to retry.")
+    else:
+        st.session_state.flash = ("success", f"Sent {sent} result emails.")
+
+
+def do_publish(game: Dict) -> None:
+    update_game(game, {"published_at": datetime.now(L.TZ).isoformat()})
+    send_unsent(game)
+
+
+def add_player(game: Dict, name: str, email: str, locked: bool) -> None:
+    gr = game_rows(game)
+    if any(r["email"].lower() == email.strip().lower() for r in gr):
+        st.session_state.flash = ("error", f"{email} is already in this game.")
+        return
+    inserted = get_db().table(TABLE).insert({
+        "session_date": game["game_date"].isoformat(), "name": name.strip(), "email": email.strip().lower(),
+        "gender_match": game["gender_match"], "payment_method": None, "lottery_locked": locked,
+    }).execute().data[0]
+    if game.get("drawn_at") and locked:  # already drawn: put them at the top now
+        everyone = gr + [dict(inserted, lottery_rank=None)]
+        before = {r["id"]: r.get("lottery_rank") for r in everyone}
+        wanted = dict(before)
+        wanted[inserted["id"]] = 0  # ahead of #1; renumber turns this into 1 and shifts everyone down
+        save_ranks(L.renumber(everyone, wanted), before)
+    st.session_state.flash = ("success", f"Added {name.strip()}.")
+
+
+def default_game(gs: List[Dict], at: datetime) -> int:
+    for wanted in ("closed", "open", "upcoming", "published"):
+        for i, g in enumerate(gs):
+            if L.game_state(g, at) == wanted:
+                return i
+    return len(gs) - 1
+
+
+def schedule_section(gs: List[Dict]) -> None:
+    with st.expander("➕ Add a week of games", expanded=not gs):
+        with st.form("add_week"):
+            monday = st.date_input("Monday of the game week", value=L.now().date() + timedelta(days=(7 - L.now().weekday()) % 7 or 7))
+            c1, c2 = st.columns(2)
+            mmp = c1.checkbox("MMP game Monday", value=True)
+            wmp = c2.checkbox("WMP game Tuesday", value=True)
+            mmp_spots = c1.number_input("MMP spots", min_value=0, value=DEFAULT_SPOTS, step=1)
+            wmp_spots = c2.number_input("WMP spots", min_value=0, value=DEFAULT_SPOTS, step=1)
+            opens_day = st.date_input("Signups open on", value=None, help="Blank = the Monday a week before")
+            opens_time = st.time_input("at", value=DEFAULT_OPEN_TIME)
+            hours = st.number_input("Entry stays open (hours)", min_value=1, value=ENTRY_HOURS, step=1)
+            go = st.form_submit_button("Add games", type="primary", use_container_width=True)
+        if go:
+            if monday.weekday() != 0:
+                st.error("Pick a Monday.")
+                return
+            opens = datetime.combine(opens_day or monday - timedelta(days=7), opens_time, L.TZ)
+            closes = opens + timedelta(hours=int(hours))
+            new = [(monday, "mmp", mmp_spots)] * mmp + [(monday + timedelta(days=1), "wmp", wmp_spots)] * wmp
+            try:
+                for d, side, spots in new:
+                    get_db().table(GAMES_TABLE).insert({
+                        "game_date": d.isoformat(), "gender_match": side, "spots": int(spots),
+                        "opens_at": opens.isoformat(), "closes_at": closes.isoformat()}).execute()
+            except Exception as e:
+                st.error(f"Couldn't add games (is that date already scheduled?): {e}")
+                return
+            st.session_state.flash = ("success", f"Added {len(new)} game(s).")
+            st.rerun()
+
+
+def game_settings(game: Dict, gr: List[Dict], state: str) -> None:
+    with st.expander("⚙️ Game settings"):
+        with st.form(f"settings_{game['game_date']}"):
+            spots = st.number_input("Spots (organizers included)", min_value=0, value=int(game["spots"]), step=1)
+            locked_dates = state in ("published", "over")
+            o1, o2 = st.columns(2)
+            od = o1.date_input("Opens", value=game["opens_at"].astimezone(L.TZ).date(), disabled=locked_dates)
+            ot = o2.time_input("Opens at", value=game["opens_at"].astimezone(L.TZ).time(), disabled=locked_dates)
+            c1, c2 = st.columns(2)
+            cd = c1.date_input("Closes", value=game["closes_at"].astimezone(L.TZ).date(), disabled=locked_dates)
+            ct = c2.time_input("Closes at", value=game["closes_at"].astimezone(L.TZ).time(), disabled=locked_dates)
+            if state == "published":
+                st.caption("Results are out: changing spots moves people between the roster and waitlist "
+                           "without emailing them.")
+            save = st.form_submit_button("Save settings", use_container_width=True)
+        if save:
+            opens, closes = datetime.combine(od, ot, L.TZ), datetime.combine(cd, ct, L.TZ)
+            if closes <= opens:
+                st.error("Closing time must be after opening time.")
+                return
+            update_game(game, {"spots": int(spots), "opens_at": opens.isoformat(), "closes_at": closes.isoformat()})
+            st.session_state.flash = ("success", "Saved")
+            st.rerun()
+        if not gr and st.button("🗑️ Delete this game", key=f"delgame{game['game_date']}"):
+            get_db().table(GAMES_TABLE).delete().eq("game_date", game["game_date"].isoformat()).execute()
+            st.session_state.pop("lottery_date", None)
+            st.session_state.flash = ("success", "Game deleted.")
+            st.rerun()
+
+
+def entrant_list(game: Dict, gr: List[Dict]) -> None:
+    on_time = sorted((r for r in gr if not L.is_late(r, game)), key=lambda r: r["name"].lower())
+    late = [r for r in gr if L.is_late(r, game)]
+    st.markdown(f"**{len(on_time)} entered** · {len(late)} late · "
+                f"{sum(1 for r in gr if r.get('lottery_locked'))} locked in")
+    if gr:
+        st.dataframe(pd.DataFrame([{
+            "Name": r["name"], "Email": r["email"],
+            "Entry": "🔒 locked in" if r.get("lottery_locked") else ("late" if L.is_late(r, game) else "on time"),
+        } for r in on_time + late]), hide_index=True, use_container_width=True)
+
+
+def edit_draw(game: Dict, gr: List[Dict]) -> None:
+    res = L.results(gr, game)
+    df = pd.DataFrame([{
+        "id": r["id"], "Position": r.get("lottery_rank"), "Name": r["name"],
+        "Result": "✅ In" if r["result"] == "in" else f"⏸️ Waitlist #{r['position']}",
+        "Locked": bool(r.get("lottery_locked")), "Late": L.is_late(r, game), "Remove": False,
+        "Email": r["email"],
+    } for r in res]).set_index("id")
+    st.caption("Change a **Position** to move someone (they go ahead of whoever has that number), tick "
+               "**Remove** to take someone out (no email), then Save. Late signups have no position and stay at "
+               "the end unless you give them one.")
+    edited = st.data_editor(
+        df, hide_index=True, use_container_width=True,
+        key=f"editor{game['game_date']}_{st.session_state.get('editor_v', 0)}",  # new key after each save
+        disabled=["Name", "Result", "Late", "Email"],
+        column_order=["Position", "Name", "Remove", "Result", "Locked", "Late", "Email"],  # phone: edits first
+        column_config={"Position": st.column_config.NumberColumn(min_value=1, step=1),
+                       "Locked": st.column_config.CheckboxColumn(help="Skips the draw and goes to the top on a redraw")},
+    )
+    if st.button("💾 Save changes", use_container_width=True, key=f"savedraw{game['game_date']}"):
+        removed = [rid for rid in edited.index if edited.at[rid, "Remove"]]
+        for rid in removed:
+            get_db().table(TABLE).update({"cancelled_at": datetime.now(L.TZ).isoformat()}).eq("id", rid).execute()
+        for rid in edited.index:
+            if rid not in removed and bool(edited.at[rid, "Locked"]) != bool(df.at[rid, "Locked"]):
+                get_db().table(TABLE).update({"lottery_locked": bool(edited.at[rid, "Locked"])}).eq("id", rid).execute()
+        keep = [r for r in gr if r["id"] not in removed]
+        wanted = {r["id"]: (None if pd.isna(edited.at[r["id"], "Position"]) else float(edited.at[r["id"], "Position"]))
+                  for r in keep}
+        save_ranks(L.renumber(keep, wanted), {r["id"]: r.get("lottery_rank") for r in keep})
+        st.session_state.editor_v = st.session_state.get("editor_v", 0) + 1
+        st.session_state.flash = ("success", "Saved")
+        st.rerun()
+
+
+def published_list(game: Dict, gr: List[Dict]) -> None:
+    res = L.results(gr, game)
+    unsent = [r for r in res if not r.get("result_emailed_at")]
+    st.markdown(f"**{sum(r['result'] == 'in' for r in res)}/{game['spots']} in** · "
+                f"{sum(r['result'] == 'waitlist' for r in res)} waitlisted · {len(unsent)} not emailed yet")
+    st.dataframe(pd.DataFrame([{
+        "#": i, "Name": r["name"],
+        "Result": "✅ In" if r["result"] == "in" else f"⏸️ Waitlist #{r['position']}",
+        "Emailed": "✉️" if r.get("result_emailed_at") else "—", "Email": r["email"],
+    } for i, r in enumerate(res, 1)]), hide_index=True, use_container_width=True)
+    if unsent and st.button(f"✉️ Send unsent emails ({len(unsent)})", type="primary", use_container_width=True):
+        send_unsent(game)
+        st.rerun()
+    st.caption("After publishing, players remove themselves on the signup site, which moves the next person up "
+               "and emails them. Track payments on **At the field**.")
+
+
+def lottery_page() -> None:
+    if games is None:
+        st.warning("**Run the migration** `supabase/migrations/20261212000000_lottery.sql` (in the winter_hoopla "
+                   "repo) in the Supabase SQL Editor to use the lottery.", icon="⚠️")
+        return
+    at = L.now()
+    cfg = email_config()
+    if cfg["enabled"] and cfg["test_recipient"]:
+        st.info(f"🧪 Test mode: every email goes to {cfg['test_recipient']}.")
+    elif not cfg["enabled"]:
+        st.warning("Email is off (or not set up) in this app's secrets, so publishing won't email anyone.")
+    if not games:
+        schedule_section(games)
+        return
+
+    labels = {i: f"{L.fmt_session(g['game_date'])} · {badge(g, at)}" for i, g in enumerate(games)}
+    # Remember the pick by date: labels change after a draw/publish, which resets a keyed selectbox.
+    dates = [g["game_date"] for g in games]
+    picked = st.session_state.get("lottery_date")
+    i = st.selectbox("Game", list(labels), format_func=labels.get, label_visibility="collapsed",
+                     index=dates.index(picked) if picked in dates else default_game(games, at))
+    st.session_state.lottery_date = dates[i]
+    game = games[i]
+    state = L.game_state(game, at)
+    gr = game_rows(game)
+    fmt = lambda dt: dt.astimezone(L.TZ).strftime("%a %b %-d, %-I:%M").replace(":00", "") + dt.astimezone(L.TZ).strftime("%p").lower()
+    st.markdown(f"### {L.game_label(game)} · {game['game_date'].strftime('%b %-d')}")
+    st.caption(f"Entry {fmt(game['opens_at'])} → {fmt(game['closes_at'])} · {game['spots']} spots · "
+               f"{badge(game, at)}")
+
+    if state in ("upcoming", "open"):
+        entrant_list(game, gr)
+        st.caption(f"You can draw once entry closes ({fmt(game['closes_at'])}).")
+    elif state == "closed" and not game.get("drawn_at"):
+        entrant_list(game, gr)
+        n_entered = sum(1 for r in gr if not L.is_late(r, game))
+        if st.button(f"🎲 Draw the lottery ({n_entered} entered, {game['spots']} spots)", type="primary",
+                     use_container_width=True, disabled=not gr):
+            do_draw(game)
+            st.rerun()
+    elif state == "closed":
+        edit_draw(game, gr)
+        st.divider()
+        c1, c2 = st.columns(2)
+        sure = c1.checkbox("Replace this order with a new random draw", key=f"redraw_ok{game['game_date']}")
+        if c2.button("🎲 Redraw", disabled=not sure, use_container_width=True):
+            do_draw(game)
+            st.rerun()
+        checked = st.checkbox("I've checked the list. Show it on the site and email everyone.",
+                              key=f"publish_ok{game['game_date']}")
+        if st.button(f"📣 Publish & email {len(gr)} people", type="primary", disabled=not checked,
+                     use_container_width=True):
+            do_publish(game)
+            st.rerun()
+    else:
+        published_list(game, gr)
+
+    if state != "over":
+        with st.expander("➕ Add a player (e.g. an organizer)"):
+            with st.form(f"addplayer{game['game_date']}", clear_on_submit=True):
+                name = st.text_input("Name")
+                email = st.text_input("Email")
+                locked = st.checkbox("Lock in: skip the lottery and go to the top of the list", value=True,
+                                     disabled=state == "published")
+                add = st.form_submit_button("Add", use_container_width=True)
+            if add:
+                if not name.strip() or "@" not in email:
+                    st.error("Enter a name and email.")
+                else:
+                    add_player(game, name, email, locked and state != "published")
+                    st.rerun()
+            if state == "published":
+                st.caption("Results are out, so new players go to the end of the waitlist. "
+                           "Tap Send unsent emails to tell them their position.")
+    game_settings(game, gr, state)
+    schedule_section(games)
+
+
+{"Lottery": lottery_page, "At the field": field_page, "Refunds": refunds_page, "Season": season_page,
  "Import": import_page, "Export": export_page}[page]()

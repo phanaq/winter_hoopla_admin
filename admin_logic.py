@@ -5,6 +5,8 @@ can be tested with fabricated data.
 """
 import csv
 import io
+import os
+import random
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
@@ -29,9 +31,33 @@ SPOTS_OVERRIDES = {
 }
 
 
+# Session 2+: games from the `games` table (one gender match per date). Filled by set_games().
+GAMES: Dict[date, Dict] = {}
+
+
+def set_games(games: Iterable[Dict]) -> None:
+    """Use the `games` table for the week picker, spots and labels (falls back to SESSIONS above)."""
+    global SESSIONS
+    GAMES.clear()
+    for g in games:
+        GAMES[date.fromisoformat(str(g["game_date"])[:10])] = g
+    if GAMES:
+        SESSIONS = sorted(GAMES)
+
+
 def spots_for(session, side: str) -> int:
     d = session if isinstance(session, date) else date.fromisoformat(str(session)[:10])
+    if d in GAMES:
+        return int(GAMES[d]["spots"])
     return SPOTS_OVERRIDES.get(d, {}).get(side, SPOTS.get(side, 0))
+
+
+def now() -> datetime:
+    # HOOPLA_NOW="2027-01-05 21:00" lets you preview the app at another time locally (same as the signup app).
+    override = os.getenv("HOOPLA_NOW")
+    if override:
+        return datetime.fromisoformat(override).replace(tzinfo=TZ)
+    return datetime.now(TZ)
 
 PAID_VIAS = ["venmo", "zelle", "cash"]
 REFUND_STATUSES = ["owed", "refunded", "not_needed"]
@@ -40,7 +66,7 @@ METHOD_TO_VIA = {"venmo": "venmo", "zelle": "zelle", "in_person": "cash"}
 STATUS_PAID = "Paid (verified)"
 STATUS_VERIFY = "Says paid on {} — verify"
 STATUS_IN_PERSON = "Pay in person — owed at field"
-STATUS_UNDECLARED = "No payment declared (moved up from waitlist)"
+STATUS_UNDECLARED = "Not paid yet"
 
 # Columns added by supabase/migrations/20261111020000_payment_tracking.sql
 PAYMENT_COLUMNS = [
@@ -78,17 +104,25 @@ def default_session(at: datetime) -> date:
 
 
 def fmt_session(d: date) -> str:
+    if d in GAMES:
+        return f"{d.strftime('%a %b')} {d.day} · {GAMES[d]['gender_match'].upper()}"
     return f"Week {SESSIONS.index(d) + 1} · {d.strftime('%a %b')} {d.day}" if d in SESSIONS else d.isoformat()
 
 
 # ---------------------------------------------------------------------------
 # Roster
 # ---------------------------------------------------------------------------
+def roster_order(row: Dict) -> Tuple:
+    """Same as app.py: lottery position first (unranked rows, e.g. late signups, go last), then signup order."""
+    rank = row.get("lottery_rank")
+    return (rank is None, rank or 0, row["id"])
+
+
 def build_roster(rows: Iterable[Dict]) -> Tuple[List[Dict], List[Dict]]:
-    """Same rule as app.py: in id order, each gender side takes its first spots_for(session, side); the rest wait."""
+    """Same rule as app.py: in roster_order, each gender side takes its first spots_for(session, side); the rest wait."""
     counts = {"mmp": 0, "wmp": 0}
     roster, waitlist = [], []
-    for row in sorted(rows, key=lambda r: r["id"]):
+    for row in sorted(rows, key=roster_order):
         side = row["gender_match"]
         if counts.get(side, 0) < spots_for(row["session_date"], side):
             counts[side] = counts.get(side, 0) + 1
@@ -162,7 +196,7 @@ def status_badge(row: Dict) -> str:
         return f"❓ Says {method.title()} — verify"
     if method == "in_person":
         return f"💵 Owes ${PRICE:g} (in person)"
-    return "⚠️ Nothing declared"
+    return f"💵 Owes ${PRICE:g}"
 
 
 def owes(row: Dict) -> bool:
@@ -541,3 +575,129 @@ def clear_payment_update(has_cols: bool = True) -> Dict:
     if not has_cols:
         return {"paid_verified": False}
     return {"paid_verified": False, "paid_via": None, "amount_paid": None, "paid_at": None, "payment_ref": None}
+
+
+# ---------------------------------------------------------------------------
+# Lottery (Session 2+)
+# ---------------------------------------------------------------------------
+# Game details used in result emails. Keep in sync with winter_hoopla/app.py.
+TIME_LABEL = "8:15 - 10:15pm"
+LOCATION = "ComEd Rec Center Indoor Turf"
+ZELLE_CONTACT = "WinterHoopla"
+APP_URL = "https://winter-hoopla.streamlit.app/"
+SIDE_LABELS = {"mmp": "MMP", "wmp": "WMP"}
+
+
+def parse_game(g: Dict) -> Dict:
+    """A `games` row with dates/timestamps parsed."""
+    return dict(
+        g,
+        game_date=date.fromisoformat(str(g["game_date"])[:10]),
+        opens_at=parse_ts(g["opens_at"]),
+        closes_at=parse_ts(g["closes_at"]),
+        drawn_at=parse_ts(g.get("drawn_at")),
+        published_at=parse_ts(g.get("published_at")),
+    )
+
+
+def game_label(game: Dict) -> str:
+    return f"{game['game_date'].strftime('%A')} {SIDE_LABELS[game['gender_match']]}"
+
+
+def game_state(game: Dict, at: datetime) -> str:
+    """Same as Game.state in app.py: upcoming → open → closed → published → over."""
+    if at >= session_ends_at(game["game_date"]):
+        return "over"
+    if game.get("published_at"):
+        return "published"
+    if at < game["opens_at"]:
+        return "upcoming"
+    if at < game["closes_at"]:
+        return "open"
+    return "closed"
+
+
+def is_late(row: Dict, game: Dict) -> bool:
+    """Signed up after lottery entry closed: never drawn, joins the end of the waitlist.
+    Locked-in players (organizers) are never late."""
+    if row.get("lottery_locked"):
+        return False
+    created = parse_ts(row.get("created_at"))
+    return bool(created and created >= game["closes_at"])
+
+
+def draw(rows: List[Dict], game: Dict, rng: Optional[random.Random] = None) -> Dict[int, Optional[int]]:
+    """New lottery_rank for every active row: locked-in players first (in signup order), then
+    everyone who entered on time in random order. Late signups get None (end of the waitlist)."""
+    rng = rng or random.SystemRandom()
+    entrants = [r for r in rows if r.get("lottery_locked") or not is_late(r, game)]
+    locked = sorted((r for r in entrants if r.get("lottery_locked")), key=lambda r: r["id"])
+    others = [r for r in entrants if not r.get("lottery_locked")]
+    rng.shuffle(others)
+    ranks: Dict[int, Optional[int]] = {r["id"]: None for r in rows}
+    ranks.update({r["id"]: i for i, r in enumerate(locked + others, 1)})
+    return ranks
+
+
+def renumber(rows: List[Dict], wanted: Dict[int, Optional[float]]) -> Dict[int, Optional[int]]:
+    """Turn hand-edited positions into clean ranks 1..n.
+
+    `wanted` maps row id → the position typed in (None = leave unranked, i.e. late signup at the end).
+    Someone moved to an existing position goes ahead of the person already there.
+    """
+    current = {r["id"]: i for i, r in enumerate(sorted(rows, key=roster_order))}
+    ranked = [r for r in rows if wanted.get(r["id"]) is not None]
+    changed = {r["id"] for r in ranked if wanted[r["id"]] != r.get("lottery_rank")}
+    ranked.sort(key=lambda r: (wanted[r["id"]], r["id"] not in changed, current[r["id"]]))
+    ranks: Dict[int, Optional[int]] = {r["id"]: None for r in rows}
+    ranks.update({r["id"]: i for i, r in enumerate(ranked, 1)})
+    return ranks
+
+
+def results(rows: List[Dict], game: Dict) -> List[Dict]:
+    """Every active row in roster order, with result 'in' or 'waitlist' and waitlist position."""
+    out = []
+    for i, r in enumerate(sorted(rows, key=roster_order)):
+        in_game = i < int(game["spots"])
+        out.append(dict(r, result="in" if in_game else "waitlist",
+                        position=None if in_game else i - int(game["spots"]) + 1))
+    return out
+
+
+def payment_text() -> str:
+    # Keep in sync with payment_options_text() in winter_hoopla/app.py.
+    return (
+        f"Please pay ${PRICE:g} (standard rate; our sliding scale runs from $10 to $30) before the session, "
+        "or in cash at the field:\n"
+        f"- Zelle ID: {ZELLE_CONTACT}. "
+        "Please include the date of play. Use the Zelle ID (or the QR code on the signup page), "
+        "NOT an email address. Zelle payments sent to an email address will not go through.\n"
+        "- Cash in person at the field\n"
+    )
+
+
+def result_email(row: Dict, game: Dict, on_roster: bool, position: Optional[int] = None) -> Tuple[str, str]:
+    """(subject, body). Keep in sync with email_result() in winter_hoopla/app.py."""
+    d = game["game_date"]
+    day = d.strftime("%A, %B ") + str(d.day)
+    label = f"the {SIDE_LABELS[game['gender_match']]} game"
+    details = (f"Game: {SIDE_LABELS[game['gender_match']]} Winter Hoopla indoor goaltimate\n"
+               f"Date/Time: {day}, {TIME_LABEL}\nLocation: {LOCATION}\n")
+    sign_off = "- Annie\n\n(This is an automated email.)"
+    if on_roster:
+        return f"Winter Hoopla - You're in for {day}", (
+            f"Hi {row['name']},\n\n"
+            f"You have a spot in {label} on {day}!\n\n"
+            f"{details}\n"
+            f"{payment_text()}\n"
+            f"If you can't make it, please remove your signup at {APP_URL} so the next person on the waitlist "
+            "gets your spot. If you've already paid, Annie will refund you as soon as she can.\n\n"
+            f"See you on the field!\n{sign_off}"
+        )
+    return f"Winter Hoopla - Waitlisted for {day}", (
+        f"Hi {row['name']},\n\n"
+        f"You're #{position} on the waitlist for {label} on {day}. "
+        "No payment is needed for now. If a spot opens up, we'll email you right away with payment options.\n\n"
+        f"{details}\n"
+        f"If you no longer want a spot, please remove yourself from the waitlist at {APP_URL}.\n\n{sign_off}"
+    )

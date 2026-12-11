@@ -51,6 +51,18 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 ## Using it
 
+- **Lottery** (Session 2): one game at a time (the picker opens on whichever game needs you next).
+  - **Add a week of games:** pick the Monday; it adds the Monday MMP and Tuesday WMP games with
+    signups opening 8pm the Monday before, for 24 hours, and 18 spots each (all editable). Change a
+    game's spots or times under **Game settings**.
+  - **Add a player:** for organizers, tick **Lock in** so they skip the draw and go to the top.
+  - **Draw the lottery** once entry closes. The order is private until you publish. Change a
+    **Position** to move someone (they go ahead of whoever had that number), tick **Remove** to take
+    someone out (no email), then **Save changes**. **Redraw** replaces the order.
+  - **Publish & email:** shows the roster and waitlist on the signup site and emails everyone their
+    result. If any emails fail (or email was off), **Send unsent emails** sends only the missing ones.
+  - Needs the `[email]` secrets (see the template). With `test_recipient` set, every email goes to
+    that address instead, for testing. Needs the `games` migration from the winter_hoopla repo.
 - **At the field** (the default screen): opens on today's or the next session (Chicago time).
   The top line shows how many people are here, $ collected and $ owed. People who still owe are
   listed first, and the **Owes me** filter shows only them. Each player has two buttons:
