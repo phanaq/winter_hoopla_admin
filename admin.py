@@ -695,7 +695,11 @@ def edit_draw(game: Dict, gr: List[Dict]) -> None:
         st.rerun()
 
 
-def published_list(game: Dict, gr: List[Dict]) -> None:
+def published_list(game: Dict, gr: List[Dict], over: bool) -> None:
+    if not game.get("published_at"):  # the game's date passed before results were published
+        st.info("Results weren't published for this game, so no result emails were sent.")
+        entrant_list(game, gr)
+        return
     res = L.results(gr, game)
     unsent = [r for r in res if not r.get("result_emailed_at")]
     st.markdown(f"**{sum(r['result'] == 'in' for r in res)}/{game['spots']} in** · "
@@ -705,6 +709,8 @@ def published_list(game: Dict, gr: List[Dict]) -> None:
         "Result": "✅ In" if r["result"] == "in" else f"⏸️ Waitlist #{r['position']}",
         "Emailed": "✉️" if r.get("result_emailed_at") else "—", "Email": r["email"],
     } for i, r in enumerate(res, 1)]), hide_index=True, use_container_width=True)
+    if over:  # too late to tell anyone they're in
+        return
     if unsent and st.button(f"✉️ Send unsent emails ({len(unsent)})", type="primary", use_container_width=True):
         send_unsent(game)
         st.rerun()
@@ -767,7 +773,7 @@ def lottery_page() -> None:
             do_publish(game)
             st.rerun()
     else:
-        published_list(game, gr)
+        published_list(game, gr, over=state == "over")
 
     if state != "over":
         with st.expander("➕ Add a player (e.g. an organizer)"):
