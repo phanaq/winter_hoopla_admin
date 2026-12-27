@@ -53,11 +53,11 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 - **Lottery** (Session 2): one game at a time (the picker opens on whichever game needs you next).
   - **Add nights:** adds a run of Tuesdays (it starts out filled in for Jan 5 - Mar 2), each with a WMP
-    session (7:00 - 8:30pm) and an MMP session (9:00 - 10:30pm). Signups open 8pm the Tuesday before,
-    for 24 hours, with 18 spots each (all editable). Each email can be in one session per night. Change a
+    session (7:00 - 8:30pm) and an MMP session (9:00 - 10:30pm). All the lotteries open
+    right away and each closes at noon the Friday before, with 18 spots each (all editable). Each email can be in one session per night. Change a
     game's spots or times under **Game settings**.
   - **Add a player:** for organizers, tick **Lock in** so they skip the draw and go to the top.
-  - **Draw the lottery** once entry closes. The order is private until you publish. Change a
+  - **Draw the lottery** once entry closes on Friday at noon, and publish at 2pm, when players expect results. The order is private until you publish. Change a
     **Position** to move someone (they go ahead of whoever had that number), tick **Remove** to take
     someone out (no email), then **Save changes**. **Redraw** replaces the order.
   - **Publish & email:** shows the roster and waitlist on the signup site and emails everyone their

@@ -93,7 +93,13 @@ def has_payment_columns() -> bool:
 
 
 def load_rows() -> List[Dict]:
-    return get_db().table(TABLE).select("*").order("id").execute().data or []
+    """Every signup, read in pages: Supabase returns at most 1000 rows per request."""
+    out: List[Dict] = []
+    while True:
+        data = get_db().table(TABLE).select("*").order("id").range(len(out), len(out) + 999).execute().data or []
+        out += data
+        if len(data) < 1000:
+            return out
 
 
 def write(row_id: int, values: Dict) -> None:
@@ -286,6 +292,8 @@ def field_page() -> None:
     if not roster and not waitlist:
         st.info("No signups for this week yet.")
         return
+    if any(L.awaiting_results(r) for r in waitlist):
+        st.info("Lottery results aren't published for this night yet, so those players are under Waitlist.")
     f1, f2 = st.columns([6, 1])
     options = ["Owes me"] + (["Not here"] if HAS_COLS else []) + (["No waiver"] if HAS_WAIVERS else []) + ["All"]
     flt = f1.segmented_control("Show", options, default="All",
@@ -460,9 +468,8 @@ def export_page() -> None:
 # Lottery (Session 2+): schedule, draw, hand edits, publish + result emails
 # ---------------------------------------------------------------------------
 DEFAULT_SPOTS = 18
-DEFAULT_OPEN_TIME = time(20, 0)  # signups open 8pm Tuesday, a week before the games
+CLOSE_DAYS_BEFORE, CLOSE_TIME = 4, time(12, 0)  # lottery entry closes at noon the Friday before each Tuesday
 FIRST_NIGHT, LAST_NIGHT = date(2027, 1, 5), date(2027, 3, 2)  # Session 2, Tuesdays
-ENTRY_HOURS = 24
 STATE_BADGE = {"upcoming": "⏳ Not open yet", "open": "🎟️ Entry open", "closed": "🎲 Ready to draw",
                "published": "📣 Published", "over": "✔️ Played"}
 
@@ -612,9 +619,12 @@ def schedule_section(gs: List[Dict]) -> None:
             mmp = c2.checkbox(f"MMP {L.TIME_LABELS['mmp']}", value=True)
             wmp_spots = c1.number_input("WMP spots", min_value=0, value=DEFAULT_SPOTS, step=1)
             mmp_spots = c2.number_input("MMP spots", min_value=0, value=DEFAULT_SPOTS, step=1)
-            days_before = st.number_input("Signups open this many days before", min_value=1, value=7, step=1)
-            opens_time = st.time_input("at", value=DEFAULT_OPEN_TIME)
-            hours = st.number_input("Entry stays open (hours)", min_value=1, value=ENTRY_HOURS, step=1)
+            o1, o2 = st.columns(2)
+            opens_day = o1.date_input("All lotteries open", value=L.now().date())
+            opens_time = o2.time_input("Open at", value=time(0, 0), help="Midnight today opens them right away")
+            days_before = c1.number_input("Close this many days before", min_value=0, value=CLOSE_DAYS_BEFORE, step=1,
+                                          help="4 = the Friday before each Tuesday")
+            closes_time = c2.time_input("Close at", value=CLOSE_TIME)
             go = st.form_submit_button("Add nights", type="primary", use_container_width=True)
         if go:
             if night.weekday() != 1:
@@ -625,9 +635,12 @@ def schedule_section(gs: List[Dict]) -> None:
                 st.error("Pick at least one session.")
                 return
             new = []
+            opens = datetime.combine(opens_day, opens_time, L.TZ)
+            if opens >= datetime.combine(night - timedelta(days=int(days_before)), closes_time, L.TZ):
+                st.error("The first lottery would close before it opens. Check the dates.")
+                return
             for d in (night + timedelta(weeks=i) for i in range(int(weeks))):
-                opens = datetime.combine(d - timedelta(days=int(days_before)), opens_time, L.TZ)
-                closes = opens + timedelta(hours=int(hours))
+                closes = datetime.combine(d - timedelta(days=int(days_before)), closes_time, L.TZ)
                 new += [{"game_date": d.isoformat(), "gender_match": side, "spots": int(spots),
                          "opens_at": opens.isoformat(), "closes_at": closes.isoformat()} for side, spots in sides]
             try:

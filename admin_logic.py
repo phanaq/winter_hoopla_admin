@@ -132,13 +132,20 @@ def roster_order(row: Dict) -> Tuple:
     return (rank is None, rank or 0, row["id"])
 
 
+def awaiting_results(row: Dict) -> bool:
+    game = GAMES.get((date.fromisoformat(str(row["session_date"])[:10]), row["gender_match"]))
+    return bool(game) and not game.get("published_at")
+
+
 def build_roster(rows: Iterable[Dict]) -> Tuple[List[Dict], List[Dict]]:
     """Same rule as app.py: in roster_order, each gender side takes its first spots_for(session, side); the rest wait."""
     counts = {"mmp": 0, "wmp": 0}
     roster, waitlist = [], []
     for row in sorted(rows, key=roster_order):
         side = row["gender_match"]
-        if counts.get(side, 0) < spots_for(row["session_date"], side):
+        if awaiting_results(row):  # only entered in the lottery: nobody has a spot (or owes anything) yet
+            waitlist.append(row)
+        elif counts.get(side, 0) < spots_for(row["session_date"], side):
             counts[side] = counts.get(side, 0) + 1
             roster.append(row)
         else:
@@ -280,7 +287,7 @@ def season_overview(all_rows: List[Dict]) -> pd.DataFrame:
     for s in SESSIONS:
         roster, waitlist = build_roster(active_rows(all_rows, s))
         rostered_ids.update(r["id"] for r in roster)
-        waitlisted_ids.update(r["id"] for r in waitlist)
+        waitlisted_ids.update(r["id"] for r in waitlist if not awaiting_results(r))
     refunds = {r["id"]: r for r in refund_rows(all_rows)}
 
     players: Dict[str, Dict] = {}
@@ -601,6 +608,9 @@ TIME_LABELS = {"wmp": "7:00 - 8:30pm", "mmp": "9:00 - 10:30pm"}
 PICKUP_TIME = "8:30 - 9:00pm"  # bonus mixed pickup between the two sessions
 LOCATION = "ComEd Rec Center Indoor Turf"
 ZELLE_CONTACT = "WinterHoopla"
+ZELLE_URL = "https://enroll.zellepay.com/qr-codes/?data=eyJuYW1lIjoiV0lOVEVSIEhPT1BMQSBMTEMiLCJ0b2tlbiI6IndpbnRlcmhvb3BsYSIsImFjdGlvbiI6InBheW1lbnQifQ=="
+VENMO_HANDLE = "aphan"
+VENMO_URL = f"https://account.venmo.com/u/{VENMO_HANDLE}"
 APP_URL = "https://winter-hoopla.streamlit.app/"
 SIDE_LABELS = {"mmp": "MMP", "wmp": "WMP"}
 
@@ -702,11 +712,12 @@ def pickup_text() -> str:
 def payment_text() -> str:
     # Keep in sync with payment_options_text() in winter_hoopla/app.py.
     return (
-        f"We recommend ${PRICE:g} per night, pay what you can. Please pay before the session, "
-        "or in cash at the field:\n"
-        f"- Zelle ID: {ZELLE_CONTACT}. "
-        "Please include the date of play. Use the Zelle ID (or the QR code on the signup page), "
+        f"We recommend ${PRICE:g} per night, but pay what you can, no questions asked. Please pay "
+        "beforehand if possible, or at the field:\n"
+        f"- Zelle ID: {ZELLE_CONTACT} ({ZELLE_URL}). "
+        "Please include the date of play. Use the Zelle ID, link or QR code on the signup page, "
         "NOT an email address. Zelle payments sent to an email address will not go through.\n"
+        f"- Venmo: @{VENMO_HANDLE} ({VENMO_URL}). Please include the date of play.\n"
         "- Cash in person at the field\n"
     )
 
