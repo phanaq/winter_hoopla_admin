@@ -155,7 +155,7 @@ def load_games() -> Optional[List[Dict]]:
         data = get_db().table(GAMES_TABLE).select("*").order("game_date").execute().data or []
     except Exception:
         return None
-    return [L.parse_game(g) for g in data]
+    return sorted((L.parse_game(g) for g in data), key=L.game_order)
 
 
 HAS_COLS = has_payment_columns()
@@ -258,12 +258,12 @@ def player_card(row: Dict, waitlisted: bool = False) -> None:
         else:
             if HAS_COLS:
                 st.segmented_control("Via", L.PAID_VIAS, default=default_via(row), key=f"via{rid}")
-                st.number_input("Amount $", min_value=0.0, value=L.PRICE, step=5.0, key=f"amt{rid}")
+                st.number_input("Amount $", min_value=0.0, value=L.price_for(row["session_date"]), step=1.0, key=f"amt{rid}")
             st.button(f"Record payment for {row['name']}", key=f"pay{rid}", type="primary",
                       use_container_width=True,
                       on_click=lambda: write_and_close(rid, L.payment_update(
                           st.session_state.get(f"via{rid}") or default_via(row),
-                          st.session_state.get(f"amt{rid}", L.PRICE), has_cols=HAS_COLS)))
+                          st.session_state.get(f"amt{rid}", L.price_for(row["session_date"])), has_cols=HAS_COLS)))
         if HAS_WAIVERS and waiver_ok:
             signed = L.parse_ts(waivers[row["email"].strip().lower()].get("signed_at"))
             st.caption(f"📝 Waiver signed {signed.astimezone(L.TZ).strftime('%b %-d, %Y') if signed else ''}")
@@ -345,7 +345,7 @@ def refund_card(r: Dict) -> None:
                   on_click=toggle_panel, args=(f"r{rid}",))
         if not is_open:
             return
-        amt = st.number_input("Amount $", min_value=0.0, value=float(r["effective_refund_amount"] or L.PRICE),
+        amt = st.number_input("Amount $", min_value=0.0, value=float(r["effective_refund_amount"] or L.price_for(r["session_date"])),
                               step=5.0, key=f"ramt{rid}")
         when = st.date_input("Refunded on", value=datetime.now(L.TZ).date(), key=f"rdate{rid}")
         st.button(f"💸 Mark {r['name']} refunded", key=f"rdone{rid}", type="primary", use_container_width=True,
@@ -418,7 +418,7 @@ def import_page() -> None:
         for i, m in enumerate(proposals):
             p = m["payment"]
             when = p.when.astimezone(L.TZ).strftime("%b %-d") if p.when else "?"
-            warn = "" if m["amount_ok"] else f" ⚠️ amount ≠ \\${L.PRICE:g}"
+            warn = "" if m["amount_ok"] else f" ⚠️ amount ≠ \\${L.price_for(session):g}"
             st.markdown(f"**{esc(p.name)}** · \\${p.amount:g} · {when}{warn}  \n<small>{esc(p.note)}</small>",
                         unsafe_allow_html=True)
             default = m["row"]["id"] if m["row"] else 0
@@ -460,7 +460,8 @@ def export_page() -> None:
 # Lottery (Session 2+): schedule, draw, hand edits, publish + result emails
 # ---------------------------------------------------------------------------
 DEFAULT_SPOTS = 18
-DEFAULT_OPEN_TIME = time(20, 0)  # signups open 8pm Monday, a week before the Monday game
+DEFAULT_OPEN_TIME = time(20, 0)  # signups open 8pm Tuesday, a week before the games
+FIRST_NIGHT, LAST_NIGHT = date(2027, 1, 5), date(2027, 3, 2)  # Session 2, Tuesdays
 ENTRY_HOURS = 24
 STATE_BADGE = {"upcoming": "⏳ Not open yet", "open": "🎟️ Entry open", "closed": "🎲 Ready to draw",
                "published": "📣 Published", "over": "✔️ Played"}
@@ -508,11 +509,16 @@ def send_email(to_email: str, subject: str, body: str) -> Tuple[bool, str]:
 
 
 def game_rows(game: Dict) -> List[Dict]:
-    return L.active_rows(rows, game["game_date"])
+    return [r for r in L.active_rows(rows, game["game_date"]) if r["gender_match"] == game["gender_match"]]
+
+
+def widget_key(game: Dict) -> str:
+    return f"{game['game_date']}_{game['gender_match']}"
 
 
 def update_game(game: Dict, values: Dict) -> None:
-    get_db().table(GAMES_TABLE).update(values).eq("game_date", game["game_date"].isoformat()).execute()
+    get_db().table(GAMES_TABLE).update(values).eq("game_date", game["game_date"].isoformat()) \
+        .eq("gender_match", game["gender_match"]).execute()
 
 
 def save_ranks(ranks: Dict[int, Optional[int]], before: Dict[int, Optional[int]]) -> None:
@@ -532,6 +538,7 @@ def do_draw(game: Dict) -> None:
 def send_unsent(game: Dict) -> None:
     """Email everyone in this game who hasn't had their result yet (safe to repeat)."""
     fresh = get_db().table(TABLE).select("*").eq("session_date", game["game_date"].isoformat()) \
+        .eq("gender_match", game["gender_match"]) \
         .is_("cancelled_at", "null").execute().data or []
     sent, failed = 0, []
     for r in L.results(fresh, game):
@@ -562,8 +569,10 @@ def do_publish(game: Dict) -> None:
 
 def add_player(game: Dict, name: str, email: str, locked: bool) -> None:
     gr = game_rows(game)
-    if any(r["email"].lower() == email.strip().lower() for r in gr):
-        st.session_state.flash = ("error", f"{email} is already in this game.")
+    that_night = [r for r in L.active_rows(rows, game["game_date"]) if r["email"].lower() == email.strip().lower()]
+    if that_night:  # the database allows one signup per email per night
+        st.session_state.flash = ("error", f"{email} is already in the {SIDE[that_night[0]['gender_match']]} session "
+                                           "that night. Each email can be in one session per night.")
         return
     inserted = get_db().table(TABLE).insert({
         "session_date": game["game_date"].isoformat(), "name": name.strip(), "email": email.strip().lower(),
@@ -587,40 +596,52 @@ def default_game(gs: List[Dict], at: datetime) -> int:
 
 
 def schedule_section(gs: List[Dict]) -> None:
-    with st.expander("➕ Add a week of games", expanded=not gs):
-        with st.form("add_week"):
-            monday = st.date_input("Monday of the game week", value=L.now().date() + timedelta(days=(7 - L.now().weekday()) % 7 or 7))
+    with st.expander("➕ Add nights", expanded=not gs):
+        taken = {g["game_date"] for g in gs}
+        first = max(FIRST_NIGHT, L.now().date())
+        first += timedelta(days=(1 - first.weekday()) % 7)
+        while first in taken:
+            first += timedelta(days=7)
+        with st.form("add_nights"):
+            night = st.date_input("First Tuesday", value=first)
+            weeks = st.number_input("Number of weeks", min_value=1, max_value=20, step=1,
+                                    value=max(1, (LAST_NIGHT - first).days // 7 + 1),
+                                    help="Adds this many Tuesdays in a row")
             c1, c2 = st.columns(2)
-            mmp = c1.checkbox("MMP game Monday", value=True)
-            wmp = c2.checkbox("WMP game Tuesday", value=True)
-            mmp_spots = c1.number_input("MMP spots", min_value=0, value=DEFAULT_SPOTS, step=1)
-            wmp_spots = c2.number_input("WMP spots", min_value=0, value=DEFAULT_SPOTS, step=1)
-            opens_day = st.date_input("Signups open on", value=None, help="Blank = the Monday a week before")
+            wmp = c1.checkbox(f"WMP {L.TIME_LABELS['wmp']}", value=True)
+            mmp = c2.checkbox(f"MMP {L.TIME_LABELS['mmp']}", value=True)
+            wmp_spots = c1.number_input("WMP spots", min_value=0, value=DEFAULT_SPOTS, step=1)
+            mmp_spots = c2.number_input("MMP spots", min_value=0, value=DEFAULT_SPOTS, step=1)
+            days_before = st.number_input("Signups open this many days before", min_value=1, value=7, step=1)
             opens_time = st.time_input("at", value=DEFAULT_OPEN_TIME)
             hours = st.number_input("Entry stays open (hours)", min_value=1, value=ENTRY_HOURS, step=1)
-            go = st.form_submit_button("Add games", type="primary", use_container_width=True)
+            go = st.form_submit_button("Add nights", type="primary", use_container_width=True)
         if go:
-            if monday.weekday() != 0:
-                st.error("Pick a Monday.")
+            if night.weekday() != 1:
+                st.error("Pick a Tuesday.")
                 return
-            opens = datetime.combine(opens_day or monday - timedelta(days=7), opens_time, L.TZ)
-            closes = opens + timedelta(hours=int(hours))
-            new = [(monday, "mmp", mmp_spots)] * mmp + [(monday + timedelta(days=1), "wmp", wmp_spots)] * wmp
+            sides = [("wmp", wmp_spots)] * wmp + [("mmp", mmp_spots)] * mmp
+            if not sides:
+                st.error("Pick at least one session.")
+                return
+            new = []
+            for d in (night + timedelta(weeks=i) for i in range(int(weeks))):
+                opens = datetime.combine(d - timedelta(days=int(days_before)), opens_time, L.TZ)
+                closes = opens + timedelta(hours=int(hours))
+                new += [{"game_date": d.isoformat(), "gender_match": side, "spots": int(spots),
+                         "opens_at": opens.isoformat(), "closes_at": closes.isoformat()} for side, spots in sides]
             try:
-                for d, side, spots in new:
-                    get_db().table(GAMES_TABLE).insert({
-                        "game_date": d.isoformat(), "gender_match": side, "spots": int(spots),
-                        "opens_at": opens.isoformat(), "closes_at": closes.isoformat()}).execute()
+                get_db().table(GAMES_TABLE).insert(new).execute()  # one insert: all or nothing
             except Exception as e:
-                st.error(f"Couldn't add games (is that date already scheduled?): {e}")
+                st.error(f"Couldn't add these nights (is one of them already scheduled?): {e}")
                 return
-            st.session_state.flash = ("success", f"Added {len(new)} game(s).")
+            st.session_state.flash = ("success", f"Added {len(new)} sessions.")
             st.rerun()
 
 
 def game_settings(game: Dict, gr: List[Dict], state: str) -> None:
     with st.expander("⚙️ Game settings"):
-        with st.form(f"settings_{game['game_date']}"):
+        with st.form(f"settings_{widget_key(game)}"):
             spots = st.number_input("Spots (organizers included)", min_value=0, value=int(game["spots"]), step=1)
             locked_dates = state in ("published", "over")
             o1, o2 = st.columns(2)
@@ -641,9 +662,10 @@ def game_settings(game: Dict, gr: List[Dict], state: str) -> None:
             update_game(game, {"spots": int(spots), "opens_at": opens.isoformat(), "closes_at": closes.isoformat()})
             st.session_state.flash = ("success", "Saved")
             st.rerun()
-        if not gr and st.button("🗑️ Delete this game", key=f"delgame{game['game_date']}"):
-            get_db().table(GAMES_TABLE).delete().eq("game_date", game["game_date"].isoformat()).execute()
-            st.session_state.pop("lottery_date", None)
+        if not gr and st.button("🗑️ Delete this game", key=f"delgame{widget_key(game)}"):
+            get_db().table(GAMES_TABLE).delete().eq("game_date", game["game_date"].isoformat()) \
+                .eq("gender_match", game["gender_match"]).execute()
+            st.session_state.pop("lottery_pick", None)
             st.session_state.flash = ("success", "Game deleted.")
             st.rerun()
 
@@ -673,13 +695,13 @@ def edit_draw(game: Dict, gr: List[Dict]) -> None:
                "the end unless you give them one.")
     edited = st.data_editor(
         df, hide_index=True, use_container_width=True,
-        key=f"editor{game['game_date']}_{st.session_state.get('editor_v', 0)}",  # new key after each save
+        key=f"editor{widget_key(game)}_{st.session_state.get('editor_v', 0)}",  # new key after each save
         disabled=["Name", "Result", "Late", "Email"],
         column_order=["Position", "Name", "Remove", "Result", "Locked", "Late", "Email"],  # phone: edits first
         column_config={"Position": st.column_config.NumberColumn(min_value=1, step=1),
                        "Locked": st.column_config.CheckboxColumn(help="Skips the draw and goes to the top on a redraw")},
     )
-    if st.button("💾 Save changes", use_container_width=True, key=f"savedraw{game['game_date']}"):
+    if st.button("💾 Save changes", use_container_width=True, key=f"savedraw{widget_key(game)}"):
         removed = [rid for rid in edited.index if edited.at[rid, "Remove"]]
         for rid in removed:
             get_db().table(TABLE).update({"cancelled_at": datetime.now(L.TZ).isoformat()}).eq("id", rid).execute()
@@ -733,13 +755,13 @@ def lottery_page() -> None:
         schedule_section(games)
         return
 
-    labels = {i: f"{L.fmt_session(g['game_date'])} · {badge(g, at)}" for i, g in enumerate(games)}
-    # Remember the pick by date: labels change after a draw/publish, which resets a keyed selectbox.
-    dates = [g["game_date"] for g in games]
-    picked = st.session_state.get("lottery_date")
+    labels = {i: f"{L.fmt_session(g['game_date'])} · {SIDE[g['gender_match']]} · {badge(g, at)}" for i, g in enumerate(games)}
+    # Remember the pick by date and side: labels change after a draw/publish, which resets a keyed selectbox.
+    keys = [L.game_key(g) for g in games]
+    picked = st.session_state.get("lottery_pick")
     i = st.selectbox("Game", list(labels), format_func=labels.get, label_visibility="collapsed",
-                     index=dates.index(picked) if picked in dates else default_game(games, at))
-    st.session_state.lottery_date = dates[i]
+                     index=keys.index(picked) if picked in keys else default_game(games, at))
+    st.session_state.lottery_pick = keys[i]
     game = games[i]
     state = L.game_state(game, at)
     gr = game_rows(game)
@@ -762,12 +784,12 @@ def lottery_page() -> None:
         edit_draw(game, gr)
         st.divider()
         c1, c2 = st.columns(2)
-        sure = c1.checkbox("Replace this order with a new random draw", key=f"redraw_ok{game['game_date']}")
+        sure = c1.checkbox("Replace this order with a new random draw", key=f"redraw_ok{widget_key(game)}")
         if c2.button("🎲 Redraw", disabled=not sure, use_container_width=True):
             do_draw(game)
             st.rerun()
         checked = st.checkbox("I've checked the list. Show it on the site and email everyone.",
-                              key=f"publish_ok{game['game_date']}")
+                              key=f"publish_ok{widget_key(game)}")
         if st.button(f"📣 Publish & email {len(gr)} people", type="primary", disabled=not checked,
                      use_container_width=True):
             do_publish(game)
@@ -777,7 +799,7 @@ def lottery_page() -> None:
 
     if state != "over":
         with st.expander("➕ Add a player (e.g. an organizer)"):
-            with st.form(f"addplayer{game['game_date']}", clear_on_submit=True):
+            with st.form(f"addplayer{widget_key(game)}", clear_on_submit=True):
                 name = st.text_input("Name")
                 email = st.text_input("Email")
                 locked = st.checkbox("Lock in: skip the lottery and go to the top of the list", value=True,

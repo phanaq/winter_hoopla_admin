@@ -19,9 +19,11 @@ import pandas as pd
 TZ = ZoneInfo("America/Chicago")
 FIRST_SESSION = date(2026, 11, 16)  # Mondays
 NUM_SESSIONS = 7
-SESSIONS = [FIRST_SESSION + timedelta(weeks=i) for i in range(NUM_SESSIONS)]
+SESSION_1 = [FIRST_SESSION + timedelta(weeks=i) for i in range(NUM_SESSIONS)]
+SESSIONS = list(SESSION_1)  # set_games() adds the Session 2 nights
 END_TIME = time(22, 15)
-PRICE = 20.0  # standard rate (sliding scale $10-30)
+SESSION_1_PRICE = 20.0
+PRICE = 18.0  # Session 2: recommended per night, pay what you can
 SPOTS = {"mmp": 12, "wmp": 12}  # must match SPOTS / SPOTS_OVERRIDES in winter_hoopla/app.py
 # Past weeks keep the MMP limits they had (Graham and Tuc played without signing up then).
 SPOTS_OVERRIDES = {
@@ -31,24 +33,34 @@ SPOTS_OVERRIDES = {
 }
 
 
-# Session 2+: games from the `games` table (one gender match per date). Filled by set_games().
-GAMES: Dict[date, Dict] = {}
+# Session 2: games from the `games` table, keyed by (date, gender match); a night has a WMP and an MMP
+# session. Filled by set_games().
+GAMES: Dict[Tuple[date, str], Dict] = {}
 
 
 def set_games(games: Iterable[Dict]) -> None:
-    """Use the `games` table for the week picker, spots and labels (falls back to SESSIONS above)."""
+    """Add the nights in the `games` table to the week picker, after Session 1's weeks."""
     global SESSIONS
     GAMES.clear()
     for g in games:
-        GAMES[date.fromisoformat(str(g["game_date"])[:10])] = g
-    if GAMES:
-        SESSIONS = sorted(GAMES)
+        GAMES[(date.fromisoformat(str(g["game_date"])[:10]), g["gender_match"])] = g
+    SESSIONS = sorted(set(SESSION_1) | set(game_nights()))
+
+
+def game_nights() -> List[date]:
+    return sorted({d for d, _ in GAMES})
+
+
+def price_for(session) -> float:
+    """What a night costs: Session 1 keeps its $20 rate."""
+    d = session if isinstance(session, date) else date.fromisoformat(str(session)[:10])
+    return SESSION_1_PRICE if d in SESSION_1 else PRICE
 
 
 def spots_for(session, side: str) -> int:
     d = session if isinstance(session, date) else date.fromisoformat(str(session)[:10])
-    if d in GAMES:
-        return int(GAMES[d]["spots"])
+    if (d, side) in GAMES:
+        return int(GAMES[(d, side)]["spots"])
     return SPOTS_OVERRIDES.get(d, {}).get(side, SPOTS.get(side, 0))
 
 
@@ -92,7 +104,9 @@ def parse_ts(value) -> Optional[datetime]:
 
 
 def session_ends_at(session: date) -> datetime:
-    return datetime.combine(session, END_TIME, TZ)
+    """When the whole night is over."""
+    ends = [SESSION_TIMES[side][1] for d, side in GAMES if d == session]
+    return datetime.combine(session, max(ends) if ends else END_TIME, TZ)
 
 
 def default_session(at: datetime) -> date:
@@ -104,8 +118,8 @@ def default_session(at: datetime) -> date:
 
 
 def fmt_session(d: date) -> str:
-    if d in GAMES:
-        return f"{d.strftime('%a %b')} {d.day} · {GAMES[d]['gender_match'].upper()}"
+    if d in game_nights():
+        return f"{d.strftime('%a %b')} {d.day}"
     return f"Week {SESSIONS.index(d) + 1} · {d.strftime('%a %b')} {d.day}" if d in SESSIONS else d.isoformat()
 
 
@@ -172,7 +186,7 @@ def amount_collected(row: Dict) -> float:
     amt = _num(row.get("amount_paid"))
     if amt is not None and amt > 0:
         return amt
-    return PRICE if row.get("paid_verified") else 0.0
+    return price_for(row["session_date"]) if row.get("paid_verified") else 0.0
 
 
 def payment_status(row: Dict) -> str:
@@ -195,8 +209,8 @@ def status_badge(row: Dict) -> str:
     if method in ("venmo", "zelle"):
         return f"❓ Says {method.title()} — verify"
     if method == "in_person":
-        return f"💵 Owes ${PRICE:g} (in person)"
-    return f"💵 Owes ${PRICE:g}"
+        return f"💵 Owes ${price_for(row['session_date']):g} (in person)"
+    return f"💵 Owes ${price_for(row['session_date']):g}"
 
 
 def owes(row: Dict) -> bool:
@@ -209,10 +223,10 @@ def week_summary(rows: List[Dict], session: date) -> Dict:
     return {
         "roster": roster,
         "waitlist": waitlist,
-        "expected": PRICE * len(roster),
+        "expected": price_for(session) * len(roster),
         "collected": sum(amount_collected(r) for r in roster),
         "outstanding": len(unpaid),
-        "outstanding_amount": PRICE * len(unpaid),
+        "outstanding_amount": price_for(session) * len(unpaid),
         "here": sum(1 for r in roster + waitlist if r.get("attended") is True),
         "collected_all": sum(amount_collected(r) for r in roster + waitlist),
     }
@@ -246,7 +260,7 @@ def refund_rows(all_rows: List[Dict]) -> List[Dict]:
         status = r.get("refund_status") or suggestion
         amount = _num(r.get("refund_amount"))
         if amount is None:
-            amount = (amount_collected(r) or PRICE) if status != "not_needed" else 0.0
+            amount = (amount_collected(r) or price_for(r["session_date"])) if status != "not_needed" else 0.0
         out.append(dict(r, suggested_refund=suggestion, refund_reason=reason,
                         effective_refund_status=status, effective_refund_amount=amount))
     return sorted(out, key=lambda r: (str(r["session_date"]), r["id"]))
@@ -281,7 +295,7 @@ def season_overview(all_rows: List[Dict]) -> pd.DataFrame:
             p["rostered_weeks"] += 1
             p["weeks"].append(str(r["session_date"])[5:])
             if not is_paid(r):
-                p["owed"] += PRICE
+                p["owed"] += price_for(r["session_date"])
         elif r["id"] in waitlisted_ids:
             p["waitlisted_weeks"] += 1
         if r.get("attended") is True:
@@ -380,15 +394,16 @@ def session_from_note(note: str) -> Optional[date]:
     candidates = []
     for m, d in re.findall(r"\b(1[0-2]|0?[1-9])[/-]([0-3]?\d)\b", text):
         candidates.append((int(m), int(d)))
-    for mon, d in re.findall(r"\b(nov|dec)[a-z]*\.?\s*([0-3]?\d)(?:st|nd|rd|th)?\b", text):
+    for mon, d in re.findall(r"\b(nov|dec|jan|feb|mar)[a-z]*\.?\s*([0-3]?\d)(?:st|nd|rd|th)?\b", text):
         candidates.append((_MONTHS[mon], int(d)))
     for m, d in candidates:
         for s in SESSIONS:
             if (s.month, s.day) == (m, d):
                 return s
-    wk = re.search(r"\b(?:week|wk)\s*#?\s*([1-7])\b", text)
+    wk = re.search(r"\b(?:week|wk)\s*#?\s*(\d{1,2})\b", text)
     if wk:
-        return SESSIONS[int(wk.group(1)) - 1]
+        nights, i = game_nights() or SESSION_1, int(wk.group(1)) - 1  # "week 2" means the current session's
+        return nights[i] if 0 <= i < len(nights) else None
     return None
 
 
@@ -549,7 +564,7 @@ def match_payments(payments: List[Payment], rows: List[Dict], session: date,
     for pi, p in enumerate(pays):
         s, r = best.get(pi, (0.0, None))
         out.append({"payment": p, "row": r, "score": round(s, 2),
-                    "amount_ok": abs(p.amount - PRICE) < 0.01})
+                    "amount_ok": abs(p.amount - price_for(session)) < 0.01})
     return out
 
 
@@ -581,7 +596,9 @@ def clear_payment_update(has_cols: bool = True) -> Dict:
 # Lottery (Session 2+)
 # ---------------------------------------------------------------------------
 # Game details used in result emails. Keep in sync with winter_hoopla/app.py.
-TIME_LABEL = "8:15 - 10:15pm"
+SESSION_TIMES = {"wmp": (time(19, 0), time(20, 30)), "mmp": (time(21, 0), time(22, 30))}
+TIME_LABELS = {"wmp": "7:00 - 8:30pm", "mmp": "9:00 - 10:30pm"}
+PICKUP_TIME = "8:30 - 9:00pm"  # bonus mixed pickup between the two sessions
 LOCATION = "ComEd Rec Center Indoor Turf"
 ZELLE_CONTACT = "WinterHoopla"
 APP_URL = "https://winter-hoopla.streamlit.app/"
@@ -600,13 +617,25 @@ def parse_game(g: Dict) -> Dict:
     )
 
 
+def game_key(game: Dict) -> Tuple[date, str]:
+    return (game["game_date"], game["gender_match"])
+
+
+def game_order(game: Dict) -> Tuple[date, time]:
+    return (game["game_date"], SESSION_TIMES[game["gender_match"]][0])
+
+
+def game_ends_at(game: Dict) -> datetime:
+    return datetime.combine(game["game_date"], SESSION_TIMES[game["gender_match"]][1], TZ)
+
+
 def game_label(game: Dict) -> str:
     return f"{game['game_date'].strftime('%A')} {SIDE_LABELS[game['gender_match']]}"
 
 
 def game_state(game: Dict, at: datetime) -> str:
     """Same as Game.state in app.py: upcoming → open → closed → published → over."""
-    if at >= session_ends_at(game["game_date"]):
+    if at >= game_ends_at(game):
         return "over"
     if game.get("published_at"):
         return "published"
@@ -664,10 +693,16 @@ def results(rows: List[Dict], game: Dict) -> List[Dict]:
     return out
 
 
+def pickup_text() -> str:
+    # Keep in sync with pickup_text() in winter_hoopla/app.py.
+    return (f"Bonus: there's a mixed/pickup session from {PICKUP_TIME}, free for everyone playing in either "
+            "the WMP or MMP session that night.\n")
+
+
 def payment_text() -> str:
     # Keep in sync with payment_options_text() in winter_hoopla/app.py.
     return (
-        f"Please pay ${PRICE:g} (standard rate; our sliding scale runs from $10 to $30) before the session, "
+        f"We recommend ${PRICE:g} per night, pay what you can. Please pay before the session, "
         "or in cash at the field:\n"
         f"- Zelle ID: {ZELLE_CONTACT}. "
         "Please include the date of play. Use the Zelle ID (or the QR code on the signup page), "
@@ -680,15 +715,16 @@ def result_email(row: Dict, game: Dict, on_roster: bool, position: Optional[int]
     """(subject, body). Keep in sync with email_result() in winter_hoopla/app.py."""
     d = game["game_date"]
     day = d.strftime("%A, %B ") + str(d.day)
-    label = f"the {SIDE_LABELS[game['gender_match']]} game"
-    details = (f"Game: {SIDE_LABELS[game['gender_match']]} Winter Hoopla indoor goaltimate\n"
-               f"Date/Time: {day}, {TIME_LABEL}\nLocation: {LOCATION}\n")
+    label = f"the {SIDE_LABELS[game['gender_match']]} session"
+    details = (f"Session: {SIDE_LABELS[game['gender_match']]} Winter Hoopla indoor goaltimate\n"
+               f"Date/Time: {day}, {TIME_LABELS[game['gender_match']]}\nLocation: {LOCATION}\n")
     sign_off = "- Annie\n\n(This is an automated email.)"
     if on_roster:
         return f"Winter Hoopla - You're in for {day}", (
             f"Hi {row['name']},\n\n"
             f"You have a spot in {label} on {day}!\n\n"
             f"{details}\n"
+            f"{pickup_text()}\n"
             f"{payment_text()}\n"
             f"If you can't make it, please remove your signup at {APP_URL} so the next person on the waitlist "
             "gets your spot. If you've already paid, Annie will refund you as soon as she can.\n\n"
