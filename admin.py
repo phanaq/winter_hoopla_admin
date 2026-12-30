@@ -615,8 +615,8 @@ def schedule_section(gs: List[Dict]) -> None:
                                     value=max(1, (LAST_NIGHT - first).days // 7 + 1),
                                     help="Adds this many Tuesdays in a row")
             c1, c2 = st.columns(2)
-            wmp = c1.checkbox(f"WMP {L.TIME_LABELS['wmp']}", value=True)
-            mmp = c2.checkbox(f"MMP {L.TIME_LABELS['mmp']}", value=True)
+            wmp = c1.checkbox("WMP", value=True)
+            mmp = c2.checkbox("MMP", value=True)
             wmp_spots = c1.number_input("WMP spots", min_value=0, value=DEFAULT_SPOTS, step=1)
             mmp_spots = c2.number_input("MMP spots", min_value=0, value=DEFAULT_SPOTS, step=1)
             o1, o2 = st.columns(2)

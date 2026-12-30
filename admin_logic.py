@@ -105,7 +105,7 @@ def parse_ts(value) -> Optional[datetime]:
 
 def session_ends_at(session: date) -> datetime:
     """When the whole night is over."""
-    ends = [SESSION_TIMES[side][1] for d, side in GAMES if d == session]
+    ends = [session_times(d, side)[1] for d, side in GAMES if d == session]
     return datetime.combine(session, max(ends) if ends else END_TIME, TZ)
 
 
@@ -603,9 +603,20 @@ def clear_payment_update(has_cols: bool = True) -> Dict:
 # Lottery (Session 2+)
 # ---------------------------------------------------------------------------
 # Game details used in result emails. Keep in sync with winter_hoopla/app.py.
-SESSION_TIMES = {"wmp": (time(19, 0), time(20, 30)), "mmp": (time(21, 0), time(22, 30))}
-TIME_LABELS = {"wmp": "7:00 - 8:30pm", "mmp": "9:00 - 10:30pm"}
-PICKUP_TIME = "8:30 - 9:00pm"  # bonus mixed pickup between the two sessions
+TIMES_CHANGE = date(2027, 2, 2)  # from this night on, MMP moves to WMP's time and there's no mixed/pickup session
+EARLY_TIMES = {"wmp": (time(19, 0), time(20, 30)), "mmp": (time(21, 0), time(22, 30))}
+EARLY_LABELS = {"wmp": "7:00 - 8:30pm", "mmp": "9:00 - 10:30pm"}
+LATE_TIMES = (time(19, 0), time(20, 30))  # both sessions
+LATE_LABEL = "7:00 - 8:30pm"
+PICKUP_TIME = "8:30 - 9:00pm"  # bonus mixed pickup between the two sessions, before TIMES_CHANGE
+
+
+def session_times(night: date, side: str) -> Tuple[time, time]:
+    return LATE_TIMES if night >= TIMES_CHANGE else EARLY_TIMES[side]
+
+
+def time_label(night: date, side: str) -> str:
+    return LATE_LABEL if night >= TIMES_CHANGE else EARLY_LABELS[side]
 LOCATION = "ComEd Rec Center Indoor Turf"
 ZELLE_CONTACT = "WinterHoopla"
 ZELLE_URL = "https://enroll.zellepay.com/qr-codes/?data=eyJuYW1lIjoiV0lOVEVSIEhPT1BMQSBMTEMiLCJ0b2tlbiI6IndpbnRlcmhvb3BsYSIsImFjdGlvbiI6InBheW1lbnQifQ=="
@@ -632,11 +643,12 @@ def game_key(game: Dict) -> Tuple[date, str]:
 
 
 def game_order(game: Dict) -> Tuple[date, time]:
-    return (game["game_date"], SESSION_TIMES[game["gender_match"]][0])
+    side = game["gender_match"]
+    return (game["game_date"], session_times(game["game_date"], side)[0], side != "wmp")  # WMP first when they tie
 
 
 def game_ends_at(game: Dict) -> datetime:
-    return datetime.combine(game["game_date"], SESSION_TIMES[game["gender_match"]][1], TZ)
+    return datetime.combine(game["game_date"], session_times(game["game_date"], game["gender_match"])[1], TZ)
 
 
 def game_label(game: Dict) -> str:
@@ -703,10 +715,12 @@ def results(rows: List[Dict], game: Dict) -> List[Dict]:
     return out
 
 
-def pickup_text() -> str:
+def pickup_text(night: date) -> str:
     # Keep in sync with pickup_text() in winter_hoopla/app.py.
+    if night >= TIMES_CHANGE:
+        return ""
     return (f"Bonus: there's a mixed/pickup session from {PICKUP_TIME}, free for everyone playing in either "
-            "the WMP or MMP session that night.\n")
+            "the WMP or MMP session that night.\n\n")
 
 
 def payment_text() -> str:
@@ -728,14 +742,14 @@ def result_email(row: Dict, game: Dict, on_roster: bool, position: Optional[int]
     day = d.strftime("%A, %B ") + str(d.day)
     label = f"the {SIDE_LABELS[game['gender_match']]} session"
     details = (f"Session: {SIDE_LABELS[game['gender_match']]} Winter Hoopla indoor goaltimate\n"
-               f"Date/Time: {day}, {TIME_LABELS[game['gender_match']]}\nLocation: {LOCATION}\n")
+               f"Date/Time: {day}, {time_label(d, game['gender_match'])}\nLocation: {LOCATION}\n")
     sign_off = "- Annie\n\n(This is an automated email.)"
     if on_roster:
         return f"Winter Hoopla - You're in for {day}", (
             f"Hi {row['name']},\n\n"
             f"You have a spot in {label} on {day}!\n\n"
             f"{details}\n"
-            f"{pickup_text()}\n"
+            f"{pickup_text(d)}"
             f"{payment_text()}\n"
             f"If you can't make it, please remove your signup at {APP_URL} so the next person on the waitlist "
             "gets your spot. If you've already paid, Annie will refund you as soon as she can.\n\n"
