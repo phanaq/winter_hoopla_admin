@@ -15,6 +15,7 @@ import pandas as pd
 import streamlit as st
 
 import admin_logic as L
+import email_text
 
 TABLE = "signups"
 SIDE = {"mmp": "MMP", "wmp": "WMP"}
@@ -192,10 +193,10 @@ flash = st.session_state.pop("flash", None)
 if flash:
     (st.toast if flash[0] == "success" else st.error)(flash[1])
 
-page = st.segmented_control("Page", ["Lottery", "At the field", "Refunds", "Season", "Import", "Export"],
+page = st.segmented_control("Page", ["Lottery", "At the field", "Emails", "Refunds", "Season", "Import", "Export"],
                             default="At the field", key="page", label_visibility="collapsed") or "At the field"
 session = None
-if page != "Lottery":  # the Lottery page has its own game picker
+if page not in ("Lottery", "Emails"):  # Lottery has its own game picker; Emails is for every week
     today_session = L.default_session(L.now())
     session = st.selectbox("Week", L.SESSIONS, index=L.SESSIONS.index(today_session),
                            format_func=L.fmt_session, key="session", label_visibility="collapsed")
@@ -515,6 +516,85 @@ def send_email(to_email: str, subject: str, body: str) -> Tuple[bool, str]:
         return False, str(e)
 
 
+def load_templates() -> Optional[Dict[str, Dict]]:
+    """Edited email wording by key, or None until 20270101000000_email_templates.sql has been run."""
+    try:
+        return {t["key"]: t for t in get_db().table(email_text.TABLE).select("*").execute().data or []}
+    except Exception:
+        return None
+
+
+def save_template(key: str) -> None:
+    subject = st.session_state.get(f"subject_{key}", "").strip()
+    body = st.session_state[f"body_{key}"].strip()
+    wrong = email_text.problems(key, subject, body)
+    if wrong:
+        st.session_state.flash = ("error", "Not saved. " + " ".join(wrong))
+        return
+    try:
+        get_db().table(email_text.TABLE).upsert({"key": key, "subject": subject, "body": body,
+                                                 "updated_at": datetime.now(L.TZ).isoformat()}).execute()
+        st.session_state.flash = ("success", "Saved. The next email uses this text.")
+    except Exception as e:
+        st.session_state.flash = ("error", f"Couldn't save: {e}")
+
+
+def reset_template(key: str) -> None:
+    try:
+        get_db().table(email_text.TABLE).delete().eq("key", key).execute()
+    except Exception as e:
+        st.session_state.flash = ("error", f"Couldn't reset: {e}")
+        return
+    st.session_state[f"subject_{key}"] = email_text.TEMPLATES[key].subject
+    st.session_state[f"body_{key}"] = email_text.TEMPLATES[key].body
+    st.session_state[f"reset_ok_{key}"] = False
+    st.session_state.flash = ("success", "Back to the original text.")
+
+
+def emails_page() -> None:
+    loaded = load_templates()
+    if loaded is None:
+        st.warning("**Run the migration** `supabase/migrations/20270101000000_email_templates.sql` (in the "
+                   "winter_hoopla repo) in the Supabase SQL Editor to edit emails. Until then you can read them here.",
+                   icon="⚠️")
+    saved = loaded or {}
+    key = st.selectbox("Email", list(email_text.TEMPLATES), format_func=lambda k: email_text.TEMPLATES[k].title)
+    original = email_text.TEMPLATES[key]
+    st.caption((f"Sent: {original.when}." if original.subject else f"{original.when}.")
+               + (" **You've edited this one.**" if key in saved else ""))
+    now_used = saved.get(key) or {"subject": original.subject, "body": original.body}
+    st.session_state.setdefault(f"body_{key}", now_used["body"])
+    subject = ""
+    if original.subject:
+        st.session_state.setdefault(f"subject_{key}", now_used["subject"])
+        subject = st.text_input("Subject", key=f"subject_{key}", disabled=loaded is None)
+    body = st.text_area("Text", key=f"body_{key}", height=420 if original.subject else 200, disabled=loaded is None)
+    fields = email_text.allowed(key)
+    if fields:
+        st.caption("Words in braces are filled in when the email is sent. You can use: "
+                   + " ".join(f"`{{{f}}}`" for f in fields))
+    wrong = email_text.problems(key, subject, body)
+    for w in wrong:
+        st.error(w)
+    changed = (subject.strip(), body.strip()) != (now_used["subject"].strip(), now_used["body"].strip())
+    st.button("💾 Save", type="primary", use_container_width=True, disabled=loaded is None,
+              on_click=save_template, args=(key,))
+    if changed and loaded is not None:
+        st.caption("You have changes that aren't saved yet.")
+
+    st.markdown("#### Preview")
+    draft = dict(saved, **{key: {"subject": subject, "body": body}})
+    show = key if original.subject else "spot"  # a shared piece is previewed inside an email that uses it
+    preview_subject, preview_body = email_text.render(show, email_text.SAMPLE, draft)
+    with st.container(border=True):
+        st.text(f"Subject: {preview_subject}")
+        st.text(preview_body)
+    if key in saved:
+        sure = st.checkbox("Replace my version with the original text", key=f"reset_ok_{key}")
+        st.button("↩ Reset to original", use_container_width=True, disabled=not sure,
+                  on_click=reset_template, args=(key,))
+
+
 def game_rows(game: Dict) -> List[Dict]:
     return [r for r in L.active_rows(rows, game["game_date"]) if r["gender_match"] == game["gender_match"]]
 
@@ -547,11 +627,12 @@ def send_unsent(game: Dict) -> None:
     fresh = get_db().table(TABLE).select("*").eq("session_date", game["game_date"].isoformat()) \
         .eq("gender_match", game["gender_match"]) \
         .is_("cancelled_at", "null").execute().data or []
+    saved = load_templates() or {}
     sent, failed = 0, []
     for r in L.results(fresh, game):
         if r.get("result_emailed_at"):
             continue
-        subject, body = L.result_email(r, game, r["result"] == "in", r["position"])
+        subject, body = L.result_email(r, game, r["result"] == "in", r["position"], saved)
         ok, err = send_email(r["email"], subject, body)
         if ok:
             get_db().table(TABLE).update({"result_emailed_at": datetime.now(L.TZ).isoformat()}).eq("id", r["id"]).execute()
@@ -831,5 +912,5 @@ def lottery_page() -> None:
     schedule_section(games)
 
 
-{"Lottery": lottery_page, "At the field": field_page, "Refunds": refunds_page, "Season": season_page,
+{"Lottery": lottery_page, "Emails": emails_page, "At the field": field_page, "Refunds": refunds_page, "Season": season_page,
  "Import": import_page, "Export": export_page}[page]()

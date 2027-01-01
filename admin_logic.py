@@ -16,6 +16,8 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+import email_text
+
 TZ = ZoneInfo("America/Chicago")
 FIRST_SESSION = date(2026, 11, 16)  # Mondays
 NUM_SESSIONS = 7
@@ -608,7 +610,6 @@ EARLY_TIMES = {"wmp": (time(19, 0), time(20, 30)), "mmp": (time(21, 0), time(22,
 EARLY_LABELS = {"wmp": "7:00 - 8:30pm", "mmp": "9:00 - 10:30pm"}
 LATE_TIMES = (time(19, 0), time(20, 30))  # both sessions
 LATE_LABEL = "7:00 - 8:30pm"
-PICKUP_TIME = "8:30 - 9:00pm"  # bonus mixed pickup between the two sessions, before TIMES_CHANGE
 
 
 def session_times(night: date, side: str) -> Tuple[time, time]:
@@ -617,11 +618,6 @@ def session_times(night: date, side: str) -> Tuple[time, time]:
 
 def time_label(night: date, side: str) -> str:
     return LATE_LABEL if night >= TIMES_CHANGE else EARLY_LABELS[side]
-LOCATION = "ComEd Rec Center Indoor Turf"
-ZELLE_CONTACT = "WinterHoopla"
-VENMO_HANDLE = "aphan"
-APP_URL = "https://winter-hoopla.streamlit.app/"
-WAIVER_URL = "https://drive.google.com/file/d/1CbCuJlXK6deAakxhakcUkkTF7jypE3Np/view?usp=sharing"
 SIDE_LABELS = {"mmp": "MMP", "wmp": "WMP"}
 
 
@@ -714,56 +710,11 @@ def results(rows: List[Dict], game: Dict) -> List[Dict]:
     return out
 
 
-def pickup_text(night: date) -> str:
-    # Keep in sync with pickup_text() in winter_hoopla/app.py.
-    if night >= TIMES_CHANGE:
-        return ""
-    return (f"Bonus: there's a mixed/pickup session from {PICKUP_TIME}, free for everyone playing in either "
-            "the WMP or MMP session that night.\n\n")
-
-
-def payment_text() -> str:
-    # Keep in sync with payment_options_text() in winter_hoopla/app.py.
-    return (
-        f"We recommend ${PRICE:g} per night, but pay what you can, no questions asked. Please pay "
-        "beforehand if possible, or at the field:\n"
-        f"- Zelle ID: {ZELLE_CONTACT}. "
-        "Please include the date of play in your payment description. Use the Zelle ID, link or QR code on the signup page, "
-        "NOT an email address. Zelle payments sent to an email address will not go through.\n"
-        f"- Venmo: @{VENMO_HANDLE}. Please include the date of play in your payment description.\n"
-        "- Cash in person at the field\n"
-    )
-
-
-def waiver_text() -> str:
-    # Keep in sync with waiver_text() in winter_hoopla/app.py.
-    return f"If you haven't signed a waiver yet, please email us a signed copy or bring one with you: {WAIVER_URL}\n"
-
-
-def result_email(row: Dict, game: Dict, on_roster: bool, position: Optional[int] = None) -> Tuple[str, str]:
-    """(subject, body). Keep in sync with email_result() in winter_hoopla/app.py."""
+def result_email(row: Dict, game: Dict, on_roster: bool, position: Optional[int] = None,
+                 saved: Optional[Dict[str, Dict]] = None) -> Tuple[str, str]:
+    """(subject, body), using the wording saved on the Emails page if there is any."""
     d = game["game_date"]
-    day = d.strftime("%A, %B ") + str(d.day)
-    label = f"the {SIDE_LABELS[game['gender_match']]} session"
-    details = (f"Session: {SIDE_LABELS[game['gender_match']]} Winter Hoopla indoor goaltimate\n"
-               f"Date/Time: {day}, {time_label(d, game['gender_match'])}\nLocation: {LOCATION}\n")
-    sign_off = "- Annie\n\n(This is an automated email.)"
-    if on_roster:
-        return f"Winter Hoopla - You're in for {day}", (
-            f"Hi {row['name']},\n\n"
-            f"You have a spot in {label} on {day}!\n\n"
-            f"{details}\n"
-            f"{pickup_text(d)}"
-            f"{payment_text()}\n"
-            f"{waiver_text()}\n"
-            f"If you can't make it, please remove your signup at {APP_URL} so the next person on the waitlist "
-            "gets your spot. If you've already paid, Annie will refund you as soon as she can.\n\n"
-            f"See you on the field!\n{sign_off}"
-        )
-    return f"Winter Hoopla - Waitlisted for {day}", (
-        f"Hi {row['name']},\n\n"
-        f"You're #{position} on the waitlist for {label} on {day}. "
-        "If you are moved up from the waitlist we will send you an email.\n\n"
-        f"{details}\n"
-        f"If you no longer want a spot, please remove yourself from the waitlist at {APP_URL}.\n\n{sign_off}"
-    )
+    values = {"name": row["name"], "session": SIDE_LABELS[game["gender_match"]],
+              "date": d.strftime("%A, %B ") + str(d.day), "time": time_label(d, game["gender_match"]),
+              "position": position}
+    return email_text.render("spot" if on_roster else "waitlist", values, saved or {}, bonus=d < TIMES_CHANGE)

@@ -64,6 +64,8 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
     result. If any emails fail (or email was off), **Send unsent emails** sends only the missing ones.
   - Needs the `[email]` secrets (see the template). With `test_recipient` set, every email goes to
     that address instead, for testing. Needs the `games` migration from the winter_hoopla repo.
+- **Emails:** read, edit and preview every automatic email. Saving takes effect right away. Needs the
+  `email_templates` migration from the winter_hoopla repo; without it the page is read-only.
 - **At the field** (the default screen): opens on today's or the next session (Chicago time).
   The top line shows how many people are here, $ collected and $ owed. People who still owe are
   listed first, and the **Owes me** filter shows only them. Each player has two buttons:
