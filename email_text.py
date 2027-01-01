@@ -176,7 +176,7 @@ Already signed up? You're all set. If your plans have changed, please remove you
 Don't want these emails? Reply and we'll take you off the list.""", ("date", "session_times", "closes")),
     "friday": Template(
         "Friday: spots still open", "Friday about 3pm, only if spots are left, to the whole list minus anyone signed up",
-        "Winter Hoopla - {open_summary} still open for {date}",
+        "Winter Hoopla - {open_sessions} spots available for {date}",
         """Hi,
 
 The lottery has run for {date} and there's still room to play:
@@ -188,7 +188,7 @@ Location: ComEd Rec Center Indoor Turf
 
 {signoff}
 
-Don't want these emails? Reply and we'll take you off the list.""", ("date", "open_summary", "open_spots")),
+Don't want these emails? Reply and we'll take you off the list.""", ("date", "open_sessions", "open_summary", "open_spots")),
     "payment": Template(
         "Shared piece: payment", "Used in the emails about having a spot", "",
         """We recommend $18 per night, but pay what you can, no questions asked. Please pay beforehand if possible, or at the field:
@@ -211,7 +211,7 @@ SAMPLE = {
     "name": "Alex", "session": "WMP", "date": "Tuesday, January 12", "time": "7:00 - 8:30pm", "position": "3",
     "email": "alex@example.com", "removed_at": "Sunday, January 10 at 4:15pm", "moved_up": "Sam",
     "session_times": "- WMP: 7:00 - 8:30pm\n- MMP: 9:00 - 10:30pm", "closes": "Friday, January 8 at 12:00pm",
-    "open_summary": "2 spots in MMP", "open_spots": "- MMP, 9:00 - 10:30pm: 2 spots open",
+    "open_sessions": "MMP", "open_summary": "2 spots in MMP", "open_spots": "- MMP, 9:00 - 10:30pm: 2 spots open",
 }
 
 _FIELD = re.compile(r"\{(\w+)\}")
