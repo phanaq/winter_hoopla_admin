@@ -619,10 +619,9 @@ def time_label(night: date, side: str) -> str:
     return LATE_LABEL if night >= TIMES_CHANGE else EARLY_LABELS[side]
 LOCATION = "ComEd Rec Center Indoor Turf"
 ZELLE_CONTACT = "WinterHoopla"
-ZELLE_URL = "https://enroll.zellepay.com/qr-codes/?data=eyJuYW1lIjoiV0lOVEVSIEhPT1BMQSBMTEMiLCJ0b2tlbiI6IndpbnRlcmhvb3BsYSIsImFjdGlvbiI6InBheW1lbnQifQ=="
 VENMO_HANDLE = "aphan"
-VENMO_URL = f"https://account.venmo.com/u/{VENMO_HANDLE}"
 APP_URL = "https://winter-hoopla.streamlit.app/"
+WAIVER_URL = "https://drive.google.com/file/d/1CbCuJlXK6deAakxhakcUkkTF7jypE3Np/view?usp=sharing"
 SIDE_LABELS = {"mmp": "MMP", "wmp": "WMP"}
 
 
@@ -728,12 +727,17 @@ def payment_text() -> str:
     return (
         f"We recommend ${PRICE:g} per night, but pay what you can, no questions asked. Please pay "
         "beforehand if possible, or at the field:\n"
-        f"- Zelle ID: {ZELLE_CONTACT} ({ZELLE_URL}). "
-        "Please include the date of play. Use the Zelle ID, link or QR code on the signup page, "
+        f"- Zelle ID: {ZELLE_CONTACT}. "
+        "Please include the date of play in your payment description. Use the Zelle ID, link or QR code on the signup page, "
         "NOT an email address. Zelle payments sent to an email address will not go through.\n"
-        f"- Venmo: @{VENMO_HANDLE} ({VENMO_URL}). Please include the date of play.\n"
+        f"- Venmo: @{VENMO_HANDLE}. Please include the date of play in your payment description.\n"
         "- Cash in person at the field\n"
     )
+
+
+def waiver_text() -> str:
+    # Keep in sync with waiver_text() in winter_hoopla/app.py.
+    return f"If you haven't signed a waiver yet, please email us a signed copy or bring one with you: {WAIVER_URL}\n"
 
 
 def result_email(row: Dict, game: Dict, on_roster: bool, position: Optional[int] = None) -> Tuple[str, str]:
@@ -751,6 +755,7 @@ def result_email(row: Dict, game: Dict, on_roster: bool, position: Optional[int]
             f"{details}\n"
             f"{pickup_text(d)}"
             f"{payment_text()}\n"
+            f"{waiver_text()}\n"
             f"If you can't make it, please remove your signup at {APP_URL} so the next person on the waitlist "
             "gets your spot. If you've already paid, Annie will refund you as soon as she can.\n\n"
             f"See you on the field!\n{sign_off}"
