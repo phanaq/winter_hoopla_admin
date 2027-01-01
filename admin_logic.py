@@ -763,7 +763,7 @@ def result_email(row: Dict, game: Dict, on_roster: bool, position: Optional[int]
     return f"Winter Hoopla - Waitlisted for {day}", (
         f"Hi {row['name']},\n\n"
         f"You're #{position} on the waitlist for {label} on {day}. "
-        "No payment is needed for now. If a spot opens up, we'll email you right away with payment options.\n\n"
+        "If you are moved up from the waitlist we will send you an email.\n\n"
         f"{details}\n"
         f"If you no longer want a spot, please remove yourself from the waitlist at {APP_URL}.\n\n{sign_off}"
     )
