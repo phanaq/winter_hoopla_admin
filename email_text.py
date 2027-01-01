@@ -43,8 +43,10 @@ AUDIENCE: Dict[str, Tuple[str, str]] = {
                 "Checked when the email goes out, so it includes anyone who moved up and leaves out anyone who dropped "
                 "out. WMP and MMP get separate emails. A session is skipped if its results aren't published."),
     "wednesday": ("The whole list", _LIST + " People already signed up for that night get it too."),
-    "friday": ("The whole list, except people already signed up for that night",
-               _LIST + " Anyone playing or waitlisted in either session that night is left out too. It's only sent once "
+    "friday": ("People on the whole list who match a session with open spots, except anyone already signed up that night",
+               "If only WMP has spots, it goes to people whose **Gender match** in the sheet is WMP, and the same for MMP. "
+               "If both have spots, it goes to everyone. A blank Gender match counts as both, and people who aren't in "
+               "the sheet go by the session they've signed up for. " + _LIST + " Anyone playing or waitlisted in either session that night is left out too. It's only sent once "
                "both sessions are published and at least one has open spots."),
 }
 
@@ -175,7 +177,7 @@ Already signed up? You're all set. If your plans have changed, please remove you
 
 Don't want these emails? Reply and we'll take you off the list.""", ("date", "session_times", "closes")),
     "friday": Template(
-        "Friday: spots still open", "Friday about 3pm, only if spots are left, to the whole list minus anyone signed up",
+        "Friday: spots still open", "Friday about 3pm, only if spots are left",
         "Winter Hoopla - {open_sessions} spots available for {date}",
         """Hi,
 
