@@ -20,6 +20,34 @@ class Template(NamedTuple):
     fields: Tuple[str, ...]
 
 
+_LIST = ("The whole list is everyone with **Session 2** ticked in the signup Google Sheet, plus anyone currently signed up "
+         "for a Session 2 night. Anyone with **No emails** ticked in the sheet is left out.")
+
+# Who gets each email, and how that's decided. Keep in step with app.py, admin.py and reminders.py.
+AUDIENCE: Dict[str, Tuple[str, str]] = {
+    "spot": ("Each player with a spot in that session",
+             "Players are put in lottery order, with late signups at the end in the order they signed up. The first 18 "
+             "(or however many spots are set in Game settings) have a spot. Anyone already sent their result is skipped."),
+    "waitlist": ("Each player on the waitlist for that session",
+                 "Everyone after the last spot, in the same order. Anyone already sent their result is skipped."),
+    "moved_up": ("The one player who moves up",
+                 "When someone with a spot removes themselves on the signup site after results are out, the first person "
+                 "on the waitlist gets the spot. Nobody is emailed if the waitlist is empty."),
+    "dropped": ("The player who dropped out, with a copy to winterhoopla@gmail.com",
+                "They had a spot and removed themselves on the signup site after results were out. Removing someone in "
+                "this admin app doesn't email them."),
+    "left_waitlist": ("The player who left the waitlist",
+                      "They were on the waitlist and removed themselves on the signup site after results were out. Leaving "
+                      "a lottery before results doesn't send an email."),
+    "tuesday": ("Everyone with a spot that night, not the waitlist",
+                "Checked when the email goes out, so it includes anyone who moved up and leaves out anyone who dropped "
+                "out. WMP and MMP get separate emails. A session is skipped if its results aren't published."),
+    "wednesday": ("The whole list", _LIST + " People already signed up for that night get it too."),
+    "friday": ("The whole list, except people already signed up for that night",
+               _LIST + " Anyone playing or waitlisted in either session that night is left out too. It's only sent once "
+               "both sessions are published and at least one has open spots."),
+}
+
 PIECES = ("payment", "waiver", "bonus", "signoff")
 _GAME = ("name", "session", "date", "time")
 
@@ -191,6 +219,11 @@ _FIELD = re.compile(r"\{(\w+)\}")
 
 def allowed(key: str) -> Tuple[str, ...]:
     return TEMPLATES[key].fields + (() if key in PIECES else PIECES)
+
+
+def used_in(piece: str) -> List[str]:
+    """Titles of the emails whose original text includes a shared piece."""
+    return [t.title for t in TEMPLATES.values() if "{%s}" % piece in t.body]
 
 
 def problems(key: str, subject: str, body: str) -> List[str]:

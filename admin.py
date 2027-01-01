@@ -562,6 +562,11 @@ def emails_page() -> None:
     original = email_text.TEMPLATES[key]
     st.caption((f"Sent: {original.when}." if original.subject else f"{original.when}.")
                + (" **You've edited this one.**" if key in saved else ""))
+    if key in email_text.AUDIENCE:
+        who, how = email_text.AUDIENCE[key]
+        st.info(f"**Who gets it:** {who}.\n\n**How that's decided:** {how}")
+    else:
+        st.info("**Used in:** " + ", ".join(email_text.used_in(key)) + ".")
     now_used = saved.get(key) or {"subject": original.subject, "body": original.body}
     st.session_state.setdefault(f"body_{key}", now_used["body"])
     subject = ""
